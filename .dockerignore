@@ -1,0 +1,5 @@
+*
+!requirements.lock
+!smoke_test.py
+!start.sh
+!arena-session.sh
