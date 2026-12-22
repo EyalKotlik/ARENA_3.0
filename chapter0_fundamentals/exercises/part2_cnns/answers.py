@@ -34,7 +34,7 @@ MAIN = __name__ == "__main__"
 
 import part2_cnns.tests as tests
 import part2_cnns.utils as utils
-from plotly_utils import line
+from arena_lib.plot import line
 
 import gc, sys
 

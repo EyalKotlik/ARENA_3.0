@@ -30,9 +30,10 @@ from part2_cnns.solutions import BatchNorm2d, Conv2d, Linear, ReLU, Sequential
 
 MAIN = __name__ == "__main__"
 
-import part5_vaes_and_gans.tests as tests
-import part5_vaes_and_gans.utils as utils
-from plotly_utils import imshow
+import part51_vaes.tests as tests
+import part51_vaes.utils as utils
+import part52_gans.tests as gan_tests
+from arena_lib.plot import imshow
 
 device = t.device(
     "mps"
@@ -534,9 +535,11 @@ class Sigmoid(nn.Module):
         return 1 / (1 + t.exp(-x))
 
 
-tests.test_Tanh(Tanh)
-tests.test_LeakyReLU(LeakyReLU)
-tests.test_Sigmoid(Sigmoid)
+# ARENA removed its tests for these three, so compare with PyTorch directly
+x = t.randn(4, 5, 6)
+t.testing.assert_close(Tanh()(x), t.tanh(x))
+t.testing.assert_close(LeakyReLU(0.2)(x), nn.functional.leaky_relu(x, 0.2))
+t.testing.assert_close(Sigmoid()(x), t.sigmoid(x))
 
 
 # %%
@@ -732,7 +735,7 @@ def initialize_weights(model: nn.Module) -> None:
             nn.init.constant_(module.bias.data, 0.0)
 
 
-tests.test_initialize_weights(
+gan_tests.test_initialize_weights(
     initialize_weights, nn.ConvTranspose2d, Conv2d, Linear, BatchNorm2d
 )
 # %%

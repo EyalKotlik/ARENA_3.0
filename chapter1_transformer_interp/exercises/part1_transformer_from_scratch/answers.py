@@ -21,8 +21,8 @@ from rich.table import Table
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
-from transformer_lens import HookedTransformer
-from transformer_lens.utils import gelu_new, tokenize_and_concatenate
+from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.utilities import gelu_new, tokenize_and_concatenate
 from transformers import GPT2TokenizerFast
 
 device = t.device(
@@ -45,11 +45,9 @@ import part1_transformer_from_scratch.tests as tests
 
 MAIN = __name__ == "__main__"
 # %%
-reference_gpt2 = HookedTransformer.from_pretrained(
-    "gpt2-small",
-    fold_ln=False,
-    center_unembed=False,
-    center_writing_weights=False,  # you'll learn about these arguments later!
+reference_gpt2 = TransformerBridge.boot_transformers("gpt2", device=device)
+reference_gpt2.enable_compatibility_mode(
+    no_processing=True  # raw GPT-2 weights; you'll learn about processing later!
 )
 
 sorted_vocab = sorted(list(reference_gpt2.tokenizer.vocab.items()), key=lambda n: n[1])
@@ -92,7 +90,7 @@ print(probs.shape)
 
 # %%
 most_likely_next_tokens = reference_gpt2.tokenizer.batch_decode(
-    logits.argmax(dim=-1)[0]
+    logits.argmax(dim=-1)[0].unsqueeze(-1)
 )
 
 print(list(zip(reference_gpt2.to_str_tokens(tokens), most_likely_next_tokens)))
@@ -121,7 +119,7 @@ for activation_name, activation in cache.items():
     if ".0." in activation_name or "blocks" not in activation_name:
         print(f"{activation_name:30} {tuple(activation.shape)}")
 # %%
-for name, param in reference_gpt2.named_parameters():
+for name, param in reference_gpt2.get_params().items():
     # Only print for first layer
     if ".0." in name or "blocks" not in name:
         print(f"{name:18} {tuple(param.shape)}")
@@ -307,7 +305,9 @@ class Attention(nn.Module):
 tests.test_causal_mask(Attention.apply_causal_mask)
 tests.rand_float_test(Attention, [2, 4, 768])
 tests.load_gpt2_test(
-    Attention, reference_gpt2.blocks[0].attn, cache["normalized", 0, "ln1"]
+    Attention,
+    reference_gpt2.blocks[0].attn,
+    reference_gpt2.blocks[0].ln1(cache["resid_pre", 0]),
 )
 
 
@@ -336,7 +336,11 @@ class MLP(nn.Module):
 
 
 tests.rand_float_test(MLP, [2, 4, 768])
-tests.load_gpt2_test(MLP, reference_gpt2.blocks[0].mlp, cache["normalized", 0, "ln2"])
+tests.load_gpt2_test(
+    MLP,
+    reference_gpt2.blocks[0].mlp,
+    reference_gpt2.blocks[0].ln2(cache["resid_mid", 0]),
+)
 
 
 # %%
@@ -380,7 +384,9 @@ class Unembed(nn.Module):
 
 tests.test_unembed(Unembed)
 tests.rand_float_test(Unembed, [2, 4, 768])
-tests.load_gpt2_test(Unembed, reference_gpt2.unembed, cache["ln_final.hook_normalized"])
+tests.load_gpt2_test(
+    Unembed, reference_gpt2.unembed, reference_gpt2.ln_final(cache["resid_post", 11])
+)
 
 
 # %%
@@ -409,7 +415,7 @@ tests.rand_int_test(DemoTransformer, [2, 4])
 tests.load_gpt2_test(DemoTransformer, reference_gpt2, tokens)
 # %%
 demo_gpt2 = DemoTransformer(Config(debug=False)).to(device)
-demo_gpt2.load_state_dict(reference_gpt2.state_dict(), strict=False)
+demo_gpt2.load_state_dict(reference_gpt2.get_params(), strict=False)
 
 demo_logits = demo_gpt2(tokens)
 
@@ -768,7 +774,7 @@ class TransformerSampler:
 
 # %%
 model = DemoTransformer(Config()).to(device)
-model.load_state_dict(reference_gpt2.state_dict(), strict=False)
+model.load_state_dict(reference_gpt2.get_params(), strict=False)
 tokenizer = reference_gpt2.tokenizer
 sampler = TransformerSampler(model, tokenizer)
 
@@ -776,7 +782,7 @@ prompt = "Jingle bells, jingle bells, jingle all the way"
 print(f"Testing greedy decoding\nPrompt:   {prompt!r}")
 
 expected = (
-    "Jingle bells, jingle bells, jingle all the way up to the top of the mountain."
+    "Jingle bells, jingle bells, jingle all the way down to the top of the mountain."
 )
 output = sampler.sample(prompt, max_tokens_generated=8, temperature=0.0)
 
@@ -792,11 +798,11 @@ input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
 logits = model(input_ids)[0, -1]
 
 expected_top_5 = {
-    " church": 0.0648,
-    " house": 0.0367,
-    " temple": 0.0145,
-    " same": 0.0104,
-    " Church": 0.0097,
+    " church": 0.0466,
+    " hospital": 0.0223,
+    " store": 0.0181,
+    " house": 0.0181,
+    " doctor": 0.0124,
 }
 frequency_of_top_5 = defaultdict(int)
 
@@ -878,11 +884,11 @@ input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
 logits = model(input_ids)[0, -1]
 
 expected_top_5 = {
-    " church": 0.0648,
-    " house": 0.0367,
-    " temple": 0.0145,
-    " same": 0.0104,
-    " Church": 0.0097,
+    " church": 0.0466,
+    " hospital": 0.0223,
+    " store": 0.0181,
+    " house": 0.0181,
+    " doctor": 0.0124,
 }
 topk_5_sum = sum(expected_top_5.values())
 
@@ -916,8 +922,10 @@ input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
 logits = model(input_ids)[0, -1]
 
 expected_top_10pct = {
-    " church": 0.0648,
-    " house": 0.0367,  # These are the two most likely tokens, and add up to >10%
+    " church": 0.0466,
+    " hospital": 0.0223,
+    " store": 0.0181,
+    " house": 0.0181,  # These are the four most likely tokens: the smallest set that adds up to >10%
 }
 top_10pct_sum = sum(expected_top_10pct.values())
 

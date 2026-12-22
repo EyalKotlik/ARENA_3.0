@@ -17,14 +17,13 @@ from IPython.display import display
 from jaxtyping import Float, Int
 from torch import Tensor
 from tqdm.auto import tqdm
-from transformer_lens import (
-    ActivationCache,
-    FactoredMatrix,
-    HookedTransformer,
-    HookedTransformerConfig,
-    utils,
-)
+from transformer_lens import ActivationCache, FactoredMatrix
+from transformer_lens import utilities as utils
+from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.hook_points import HookPoint
+from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.utilities.tl_checkpoint_conversion import convert_tl_checkpoint
+from transformers import AutoTokenizer
 
 device = t.device(
     "mps"
@@ -42,9 +41,9 @@ if str(exercises_dir) not in sys.path:
     sys.path.append(str(exercises_dir))
 
 import part2_intro_to_mech_interp.tests as tests
+from arena_lib.circuits_vis import attention_patterns
+from arena_lib.plot import hist, imshow
 from plotly_utils import (
-    hist,
-    imshow,
     plot_comp_scores,
     plot_logit_attribution,
     plot_loss_difference,
@@ -55,7 +54,10 @@ t.set_grad_enabled(False)
 
 MAIN = __name__ == "__main__"
 # %%
-gpt2_small: HookedTransformer = HookedTransformer.from_pretrained("gpt2-small")
+gpt2_small: TransformerBridge = TransformerBridge.boot_transformers(
+    "gpt2", device=device
+)
+gpt2_small.enable_compatibility_mode()
 # %%
 print(gpt2_small.cfg)
 # %%
@@ -120,7 +122,7 @@ gpt2_str_tokens = gpt2_small.to_str_tokens(gpt2_text)
 
 print("Layer 0 Head Attention Patterns:")
 display(
-    cv.attention.attention_patterns(
+    attention_patterns(
         tokens=gpt2_str_tokens,
         attention=attention_pattern,
         attention_head_names=[f"L0H{i}" for i in range(12)],
@@ -152,7 +154,7 @@ cv.topk_tokens.topk_tokens(
     first_dimension_labels=list(range(12)),
 )
 # %%
-cfg = HookedTransformerConfig(
+cfg = TransformerBridgeConfig(
     d_model=768,
     d_head=64,
     n_heads=12,
@@ -163,7 +165,6 @@ cfg = HookedTransformerConfig(
     attn_only=True,  # defaults to False
     tokenizer_name="EleutherAI/gpt-neox-20b",
     seed=398,
-    use_attn_result=True,
     normalization_type=None,  # defaults to "LN", i.e. layernorm with weights & biases
     positional_embedding_type="shortformer",
 )
@@ -175,9 +176,11 @@ FILENAME = "attn_only_2L_half.pth"
 
 weights_path = hf_hub_download(repo_id=REPO_ID, filename=FILENAME)
 # %%
-model = HookedTransformer(cfg)
+tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+model = TransformerBridge.boot_native(cfg, tokenizer=tokenizer, device=device)
 pretrained_weights = t.load(weights_path, map_location=device, weights_only=True)
-model.load_state_dict(pretrained_weights)
+# the weights were saved from a HookedTransformer, so convert them to the new format
+model.load_state_dict(convert_tl_checkpoint(pretrained_weights, model.cfg))
 # %%
 text = "We think that powerful, significantly superhuman machine intelligence is more likely than not to be created this century. If current machine learning techniques were scaled up to this level, we think they would by default produce systems that are deceptive or manipulative, and that no solid plans are known for how to avoid this."
 
@@ -189,7 +192,7 @@ tokens = model.to_str_tokens(text)
 for i in range(len(attention_pattern)):
     print(f"Layer {i} attention pattern: ")
     display(
-        cv.attention.attention_patterns(
+        attention_patterns(
             tokens=tokens,
             attention=attention_pattern[i],
             attention_head_names=[f"L{i}H{j}" for j in range(model.cfg.n_heads)],
@@ -250,7 +253,7 @@ print("Heads attending to first token    = ", ", ".join(first_attn_detector(cach
 
 # %%
 def generate_repeated_tokens(
-    model: HookedTransformer, seq_len: int, batch_size: int = 1
+    model: TransformerBridge, seq_len: int, batch_size: int = 1
 ) -> Int[Tensor, "batch_size full_seq_len"]:
     """
     Generates a sequence of repeated random tokens
@@ -261,14 +264,14 @@ def generate_repeated_tokens(
     t.manual_seed(0)  # for reproducibility
     prefix = (t.ones(batch_size, 1) * model.tokenizer.bos_token_id).long()
     random_tokens = t.randint(0, model.cfg.d_vocab, (batch_size, seq_len))
-    random_tokens = t.cat((prefix, random_tokens, random_tokens), dim=-1)
+    random_tokens = t.cat((prefix, random_tokens, random_tokens), dim=-1).to(device)
     assert random_tokens.shape == (batch_size, 1 + 2 * seq_len)
 
     return random_tokens
 
 
 def run_and_cache_model_repeated_tokens(
-    model: HookedTransformer, seq_len: int, batch_size: int = 1
+    model: TransformerBridge, seq_len: int, batch_size: int = 1
 ) -> tuple[Tensor, Tensor, ActivationCache]:
     """
     Generates a sequence of repeated random tokens, and runs the model on it, returning (tokens,
@@ -299,6 +302,7 @@ rep_tokens, rep_logits, rep_cache = run_and_cache_model_repeated_tokens(
     model, seq_len, batch_size
 )
 rep_cache.remove_batch_dim()
+rep_cache.compute_head_results()  # needed for rep_cache["result", layer]
 rep_str = model.to_str_tokens(rep_tokens)
 model.reset_hooks()
 log_probs = get_log_probs(rep_logits, rep_tokens).squeeze()
@@ -312,7 +316,7 @@ for i in range(model.cfg.n_layers):
     attention_pattern = rep_cache["pattern", i]
     print(f"Layer {i} attention pattern: ")
     display(
-        cv.attention.attention_patterns(
+        attention_patterns(
             tokens=rep_str,
             attention=attention_pattern,
             attention_head_names=[f"L{i}H{j}" for j in range(model.cfg.n_heads)],
@@ -393,7 +397,7 @@ def visualize_pattern_hook(
 ):
     print("Layer: ", hook.layer())
     display(
-        cv.attention.attention_patterns(
+        attention_patterns(
             tokens=gpt2_small.to_str_tokens(rep_tokens[0]), attention=pattern.mean(0)
         )
     )
@@ -472,6 +476,7 @@ def logit_attribution(
 
 text = "We think that powerful, significantly superhuman machine intelligence is more likely than not to be created this century. If current machine learning techniques were scaled up to this level, we think they would by default produce systems that are deceptive or manipulative, and that no solid plans are known for how to avoid this."
 logits, cache = model.run_with_cache(text, remove_batch_dim=True)
+cache.compute_head_results()  # needed for cache["result", layer]
 str_tokens = model.to_str_tokens(text)
 tokens = model.to_tokens(text)
 
@@ -517,7 +522,7 @@ def head_zero_ablation_hook(
 
 
 def get_ablation_scores(
-    model: HookedTransformer,
+    model: TransformerBridge,
     tokens: Int[Tensor, "batch seq"],
     ablation_function: Callable = head_zero_ablation_hook,
 ) -> Float[Tensor, "n_layers n_heads"]:
@@ -724,7 +729,7 @@ def decompose_qk_input(
 def decompose_q(
     decomposed_qk_input: Float[Tensor, "n_heads+2 posn d_model"],
     ind_head_index: int,
-    model: HookedTransformer,
+    model: TransformerBridge,
 ) -> Float[Tensor, "n_heads+2 posn d_head"]:
     """
     Computes the tensor of query vectors for each decomposed QK input.
@@ -740,7 +745,7 @@ def decompose_q(
 def decompose_k(
     decomposed_qk_input: Float[Tensor, "n_heads+2 posn d_model"],
     ind_head_index: int,
-    model: HookedTransformer,
+    model: TransformerBridge,
 ) -> Float[Tensor, "n_heads+2 posn d_head"]:
     """
     Computes the tensor of key vectors for each decomposed QK input.
@@ -760,6 +765,7 @@ rep_tokens, rep_logits, rep_cache = run_and_cache_model_repeated_tokens(
     model, seq_len, batch_size
 )
 rep_cache.remove_batch_dim()
+rep_cache.compute_head_results()  # needed for rep_cache["result", layer]
 
 ind_head_index = 4
 
@@ -797,7 +803,7 @@ for decomposed_input, name in [(decomposed_q, "query"), (decomposed_k, "key")]:
 def decompose_attn_scores(
     decomposed_q: Float[Tensor, "q_comp q_pos d_head"],
     decomposed_k: Float[Tensor, "k_comp k_pos d_head"],
-    model: HookedTransformer,
+    model: TransformerBridge,
 ) -> Float[Tensor, "q_comp k_comp q_pos k_pos"]:
     """
     Output is decomposed_scores with shape [query_component, key_component, query_pos, key_pos]
@@ -877,7 +883,7 @@ fig.show()
 
 # %%
 def find_K_comp_full_circuit(
-    model: HookedTransformer, prev_token_head_index: int, ind_head_index: int
+    model: TransformerBridge, prev_token_head_index: int, ind_head_index: int
 ) -> FactoredMatrix:
     """
     Returns a (vocab, vocab)-size FactoredMatrix, with the first dimension being the query side
