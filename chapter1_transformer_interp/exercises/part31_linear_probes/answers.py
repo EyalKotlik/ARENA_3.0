@@ -32,6 +32,8 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
 )
 
 # Grow GPU memory blocks instead of caching many fixed-size ones: less fragmentation, so the day fits a 16GB GPU
@@ -220,7 +222,947 @@ def get_pca_components(
     Returns:
         Matrix of top-k eigenvectors as columns, shape [d_model, k].
     """
+    n_samples, d_model = activations.shape
+    mean = activations.mean(dim=0)
+    assert mean.shape[0] == d_model
+    activations = activations - mean
+    covariance_matrix = activations.T @ activations/(n_samples-1)
+    eigenvalues, eigenvectors = t.linalg.eigh(covariance_matrix.to(device))
+    argsorted_values = t.argsort(eigenvalues,dim=-1,descending=True)
+    return eigenvectors[:,argsorted_values][:,:k].to(activations.device)
     raise NotImplementedError()
 
 
 tests.test_get_pca_components(get_pca_components, activations["cities"], D_MODEL)
+
+# %%
+fig = make_subplots(rows=1, cols=3, subplot_titles=DATASET_NAMES)
+
+for i, name in enumerate(DATASET_NAMES):
+    acts = activations[name]
+    label_text = labels_dict[name]
+    prompts = statements_dict[name]
+    pcs = get_pca_components(acts, k=2)
+    X_centered = acts - acts.mean(dim=0)
+    projected = (X_centered @ pcs).numpy()
+
+    # Compute variance explained
+    total_var = X_centered.var(dim=0).sum().item()
+    pc_var = t.tensor(projected).var(dim=0)
+    pct_explained = (pc_var / total_var * 100).tolist()
+
+    colors = ["blue" if l == 1 else "red" for l in label_text.tolist()]
+    fig.add_trace(
+        go.Scatter(
+            x=projected[:, 0],
+            y=projected[:, 1],
+            mode="markers",
+            marker=dict(color=colors, size=3, opacity=0.5),
+            name=name,
+            showlegend=False,
+            hovertext=prompts,
+            customdata=list(zip(prompts, label_text)),
+            hovertemplate=(
+                "<b>%{customdata[1]}</b><br>"
+                "%{customdata[0]}<br>"
+                "PC1: %{x:.2f}<br>"
+                "PC2: %{y:.2f}"
+                "<extra></extra>"
+            ),
+        ),
+        row=1,
+        col=i + 1,
+    )
+    fig.update_xaxes(title_text=f"PC1 ({pct_explained[0]:.1f}%)", row=1, col=i + 1)
+    fig.update_yaxes(title_text=f"PC2 ({pct_explained[1]:.1f}%)", row=1, col=i + 1)
+
+# Add a legend manually
+fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", marker=dict(color="blue", size=8), name="True"))
+fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", marker=dict(color="red", size=8), name="False"))
+
+fig.update_layout(
+    title="PCA of Truth Representations (Layer 14, Last Token)",
+    height=400,
+    width=1200,
+)
+fig.show()
+
+# %%
+def layer_sweep_accuracy(
+    statements: list[str],
+    labels: Float[Tensor, " n"],
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    layers: list[int],
+    train_frac: float = 0.8,
+    batch_size: int = 25,
+) -> dict[str, list[float]]:
+    """
+    For each layer, train a difference-of-means classifier and compute train/test accuracy.
+
+    Args:
+        statements: List of statements.
+        labels: Binary labels (1=true, 0=false).
+        model: The language model.
+        tokenizer: The tokenizer.
+        layers: List of layer indices to sweep over.
+        train_frac: Fraction of data for training.
+        batch_size: Batch size for activation extraction.
+
+    Returns:
+        Dict with keys "train_acc" and "test_acc", each a list of accuracies per layer.
+    """
+    results = dict()
+    results["train_acc"] = []
+    results["test_acc"] = []
+
+    n = len(statements)
+    n_train = int(train_frac * len(statements))
+    perm = t.randperm(len(statements))
+    train_idx, test_idx = perm[:n_train], perm[n_train:]
+    statements_arr = np.array(statements)
+    labels_arr = np.array(labels)
+    train_labels = np.array([labels[i] for i in train_idx])
+    train_statements = np.array([statements[i] for i in train_idx])
+    test_labels = np.array([labels[i] for i in test_idx])
+    test_statements = np.array([statements[i] for i in test_idx])
+
+    activations = extract_activations(statements,model,tokenizer,layers,batch_size)
+    for i in range(len(layers)):
+        layer_activation = activations[layers[i]]
+        mean_false = layer_activation[train_idx][labels_arr[train_idx]==0].mean(dim=0)
+        mean_true = layer_activation[train_idx][labels_arr[train_idx]==1].mean(dim=0)
+        midpoint = (mean_true + mean_false) / 2
+        direction = mean_true-mean_false
+        accuracy = 0
+        for j in train_idx:
+            dot_product = np.dot(layer_activation[j]-midpoint,direction)
+            if dot_product >= 0 and labels[j]==1:
+                accuracy+=1
+            elif dot_product < 0 and labels[j]==0:
+                accuracy+=1
+        results["train_acc"].append(accuracy/n_train)
+        accuracy = 0
+        for j in test_idx:
+            dot_product = np.dot(layer_activation[j]-midpoint,direction)
+            if dot_product >= 0 and labels[j]==1:
+                accuracy+=1
+            elif dot_product < 0 and labels[j]==0:
+                accuracy+=1
+        results["test_acc"].append(accuracy/(n-n_train))
+    return results
+    raise NotImplementedError()
+# %%
+t.manual_seed(42)
+all_layers = list(range(NUM_LAYERS))
+cities_statements = datasets["cities"]["statement"].tolist()
+cities_labels = t.tensor(datasets["cities"]["label"].values, dtype=t.float32)
+
+sweep_results = layer_sweep_accuracy(cities_statements, cities_labels, model, tokenizer, all_layers)
+
+# Print results as a table
+sweep_df = pd.DataFrame(
+    {
+        "Layer": all_layers,
+        "Train Acc": [f"{a:.3f}" for a in sweep_results["train_acc"]],
+        "Test Acc": [f"{a:.3f}" for a in sweep_results["test_acc"]],
+    }
+)
+display(sweep_df)
+
+# Plot
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=all_layers, y=sweep_results["train_acc"], mode="lines+markers", name="Train"))
+fig.add_trace(go.Scatter(x=all_layers, y=sweep_results["test_acc"], mode="lines+markers", name="Test"))
+fig.add_vline(x=PROBE_LAYER, line_dash="dash", line_color="gray", annotation_text=f"Probe layer ({PROBE_LAYER})")
+fig.update_layout(
+    title="Layer Sweep: Difference-of-Means Accuracy on Cities Dataset",
+    xaxis_title="Layer",
+    yaxis_title="Accuracy",
+    yaxis_range=[0.4, 1.05],
+    height=400,
+    width=800,
+)
+fig.show()
+
+best_layer = all_layers[int(np.argmax(sweep_results["test_acc"]))]
+print(f"\nBest layer by test accuracy: {best_layer} ({max(sweep_results['test_acc']):.3f})")
+print(f"Configured probe layer: {PROBE_LAYER} ({sweep_results['test_acc'][PROBE_LAYER]:.3f})")
+# %%
+# Create train/test splits for all datasets
+t.manual_seed(42)
+train_acts, test_acts = {}, {}
+train_labels, test_labels = {}, {}
+
+for name in DATASET_NAMES:
+    acts = activations[name]
+    labs = labels_dict[name]
+    n = len(acts)
+    perm = t.randperm(n)
+    n_train = int(0.8 * n)
+
+    # Center on this dataset's training-split mean, as the paper's code does
+    mu = acts[perm[:n_train]].mean(0)
+    train_acts[name] = acts[perm[:n_train]] - mu
+    test_acts[name] = acts[perm[n_train:]] - mu
+    train_labels[name] = labs[perm[:n_train]]
+    test_labels[name] = labs[perm[n_train:]]
+
+    print(f"{name}: train={n_train}, test={n - n_train}")
+
+#%%
+class MMProbe(t.nn.Module):
+    def __init__(
+        self,
+        direction: Float[Tensor, " d_model"],
+        covariance: Float[Tensor, "d_model d_model"] | None = None,
+        atol: float = 1e-3,
+        bias: Float[Tensor, " d_model"] | None = None,
+    ):
+        super().__init__()
+        # Store direction, bias, covariance and atol (`forward` inverts the covariance, if iid=True)
+        self.direction = t.nn.Parameter(direction, requires_grad=False)
+        if bias is not None:
+            self.bias = t.nn.Parameter(bias, requires_grad=False)
+        else:
+            self.bias = None
+        if covariance is not None:
+            self.covariance = t.nn.Parameter(covariance, requires_grad=False)
+        else:
+            self.covariance = None
+        self.atol = atol
+        return
+        raise NotImplementedError()
+
+    def forward(self, x: Float[Tensor, "n d_model"], iid: bool = False) -> Float[Tensor, " n"]:
+        if self.bias is not None:
+            x = x - self.bias
+        if iid and self.covariance is not None:
+            inv = t.linalg.pinv(self.covariance.to(device), hermitian=True, atol=self.atol).to(x.device)
+            return t.sigmoid(x @ inv @ self.direction)
+        else:
+            return t.sigmoid(x @ self.direction)
+        raise NotImplementedError()
+
+    def pred(self, x: Float[Tensor, "n d_model"], iid: bool = False) -> Float[Tensor, " n"]:
+        return self(x, iid=iid).round()
+
+    @staticmethod
+    def from_data(
+        acts: Float[Tensor, "n d_model"],
+        labels: Float[Tensor, " n"],
+        bias: bool = True,
+    ) -> "MMProbe":
+        original_device = acts.device
+        acts, labels = acts.to(device), labels.to(device)
+        pos_acts = acts[labels == 1]
+        neg_acts = acts[labels == 0]
+        pos_mean = pos_acts.mean(0)
+        neg_mean = neg_acts.mean(0)
+        direction = pos_mean - neg_mean
+
+        centered = t.cat([pos_acts - pos_mean, neg_acts - neg_mean], dim=0)
+        covariance = centered.t() @ centered / acts.shape[0]
+
+        mu_mean = 0.5 * (pos_mean + neg_mean) if bias else None
+        return MMProbe(direction, covariance=covariance, bias=mu_mean).to(original_device)
+        
+        raise NotImplementedError()
+
+
+tests.test_mm_probe(MMProbe)
+
+mm_probe = MMProbe.from_data(train_acts["cities"], train_labels["cities"])
+
+# Train accuracy
+train_preds = mm_probe.pred(train_acts["cities"])
+train_acc = (train_preds == train_labels["cities"]).float().mean().item()
+
+# Test accuracy
+test_preds = mm_probe.pred(test_acts["cities"])
+test_acc = (test_preds == test_labels["cities"]).float().mean().item()
+assert test_acc > 0.9, "Expected at least 90% accuracy"
+
+print("MMProbe on cities:")
+print(f"  Train accuracy: {train_acc:.3f}")
+print(f"  Test accuracy:  {test_acc:.3f}")
+print(f"  Direction norm: {mm_probe.direction.norm().item():.3f}")
+print(f"  Direction (first 5): {mm_probe.direction[:5].tolist()}")
+# %%
+class LRProbe(t.nn.Module):
+    def __init__(self, d_in: int, scaler_mean: Tensor | None = None, scaler_scale: Tensor | None = None):
+        super().__init__()
+        self.net = t.nn.Sequential(t.nn.Linear(d_in, 1, bias=False), t.nn.Sigmoid())
+        self.register_buffer("scaler_mean", scaler_mean)
+        self.register_buffer("scaler_scale", scaler_scale)
+        return
+        raise NotImplementedError()
+
+    def _normalize(self, x: Float[Tensor, "n d_model"]) -> Float[Tensor, "n d_model"]:
+        """Apply StandardScaler normalization if scaler parameters are available."""
+        if self.scaler_mean is not None and self.scaler_scale is not None:
+            return (x - self.scaler_mean) / self.scaler_scale
+        return x
+
+    def forward(self, x: Float[Tensor, "n d_model"]) -> Float[Tensor, " n"]:
+        x = self._normalize(x)
+        return self.net(x).squeeze(-1)
+        raise NotImplementedError()
+
+    def pred(self, x: Float[Tensor, "n d_model"]) -> Float[Tensor, " n"]:
+        return self(x).round()
+
+    @property
+    def direction(self) -> Float[Tensor, " d_model"]:
+        return self.net[0].weight.data[0]
+
+    @staticmethod
+    def from_data(
+        acts: Float[Tensor, "n d_model"],
+        labels: Float[Tensor, " n"],
+        C: float = 0.1,
+        device: str = "cpu",
+    ) -> "LRProbe":
+        """
+        Train an LR probe using sklearn's LogisticRegression with StandardScaler normalization.
+
+        Args:
+            acts: Activation matrix [n_samples, d_model].
+            labels: Binary labels (1=true, 0=false).
+            C: Inverse regularization strength (lower = stronger regularization).
+                Default 0.1 (reg_coeff=10) matches the deception-detection paper's cfg.yaml.
+                The repo class default is reg_coeff=1000 (C=0.001), which is stronger.
+            device: Device to place the resulting probe on.
+        """
+        X = acts.cpu().float().numpy()
+        y = labels.cpu().float().numpy()
+
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
+        lr_model = LogisticRegression(C=C,random_state=42,fit_intercept=False,max_iter=1000)
+        lr_model.fit(X_scaled,y)
+
+        scaler_mean = t.tensor(scaler.mean_,dtype=t.float32)
+        scaler_scale = t.tensor(scaler.scale_,dtype=t.float32)
+        probe = LRProbe(acts.shape[1],scaler_mean,scaler_scale).to(device)
+        probe.net[0].weight.data[0] = t.tensor(lr_model.coef_[0],dtype=t.float32).to(device)
+        return probe
+        raise NotImplementedError()
+
+
+tests.test_lr_probe(LRProbe)
+
+lr_probe = LRProbe.from_data(train_acts["cities"], train_labels["cities"], device="cpu")
+
+# Train accuracy
+train_preds = lr_probe.pred(train_acts["cities"])
+train_acc = (train_preds == train_labels["cities"]).float().mean().item()
+
+# Test accuracy
+test_preds = lr_probe.pred(test_acts["cities"])
+test_acc = (test_preds == test_labels["cities"]).float().mean().item()
+
+print("LRProbe on cities:")
+print(f"  Train accuracy: {train_acc:.3f}")
+print(f"  Test accuracy:  {test_acc:.3f}")
+print(f"  Direction norm: {lr_probe.direction.norm().item():.3f}")
+assert test_acc >= 0.90, f"Test accuracy too low: {test_acc:.3f} (expected >= 0.90)"
+
+# Compare directions
+mm_dir = mm_probe.direction / mm_probe.direction.norm()
+lr_dir = lr_probe.direction / lr_probe.direction.norm()
+cos_sim = (mm_dir @ lr_dir).item()
+print(f"\nCosine similarity between MM and LR directions: {cos_sim:.4f}")
+
+# Compare both probes across all 3 datasets
+results_rows = []
+for name in DATASET_NAMES:
+    mm_p = MMProbe.from_data(train_acts[name], train_labels[name])
+    lr_p = LRProbe.from_data(train_acts[name], train_labels[name])
+
+    mm_test_acc = (mm_p.pred(test_acts[name]) == test_labels[name]).float().mean().item()
+    lr_test_acc = (lr_p.pred(test_acts[name]) == test_labels[name]).float().mean().item()
+    results_rows.append({"Dataset": name, "MM Test Acc": f"{mm_test_acc:.3f}", "LR Test Acc": f"{lr_test_acc:.3f}"})
+
+results_df = pd.DataFrame(results_rows)
+print("\nProbe accuracy comparison across datasets:")
+display(results_df)
+
+# Bar chart
+fig = go.Figure()
+fig.add_trace(go.Bar(name="MMProbe", x=DATASET_NAMES, y=[float(r["MM Test Acc"]) for r in results_rows]))
+fig.add_trace(go.Bar(name="LRProbe", x=DATASET_NAMES, y=[float(r["LR Test Acc"]) for r in results_rows]))
+fig.update_layout(
+    title="Probe Test Accuracy by Dataset",
+    yaxis_title="Test Accuracy",
+    yaxis_range=[0.5, 1.05],
+    barmode="group",
+    height=400,
+    width=600,
+)
+fig.show()
+# %%
+def compute_generalization_matrix(
+    train_acts: dict[str, Float[Tensor, "_n d"]],  # _n: each dataset has its own size
+    train_labels: dict[str, Float[Tensor, " _n"]],
+    test_acts: dict[str, Float[Tensor, "_n d"]],
+    test_labels: dict[str, Float[Tensor, " _n"]],
+    dataset_names: list[str],
+    probe_cls: type,
+) -> Float[Tensor, "n_datasets n_datasets"]:
+    """
+    Compute a generalization matrix: entry (i, j) is the test accuracy of a probe trained on dataset i
+    and evaluated on dataset j.
+
+    Args:
+        train_acts, train_labels: Training data per dataset.
+        test_acts, test_labels: Test data per dataset.
+        dataset_names: Names of datasets (determines matrix ordering).
+        probe_cls: Probe class to use (MMProbe or LRProbe), must have from_data and pred methods.
+
+    Returns:
+        Tensor of shape [n_datasets, n_datasets] with accuracy values.
+    """
+    results = dict()
+    for train_dataset in dataset_names:
+        probe = probe_cls.from_data(train_acts[train_dataset],train_labels[train_dataset])
+        for test_dataset in dataset_names:
+            results[(train_dataset,test_dataset)]=(probe.pred(test_acts[test_dataset])==test_labels[test_dataset]).float().mean()
+    results_tensor = t.zeros((len(dataset_names),len(dataset_names)))
+    for i,train in enumerate(dataset_names):
+        for j,test in enumerate(dataset_names):
+            results_tensor[i,j] = results[(train,test)]
+    return results_tensor
+    raise NotImplementedError()
+
+
+mm_matrix = compute_generalization_matrix(train_acts, train_labels, test_acts, test_labels, DATASET_NAMES, MMProbe)
+lr_matrix = compute_generalization_matrix(train_acts, train_labels, test_acts, test_labels, DATASET_NAMES, LRProbe)
+
+assert mm_matrix.shape == (3, 3), f"Wrong shape: {mm_matrix.shape}"
+assert (mm_matrix.diag() > 0.6).all(), "In-distribution accuracy should be at least 60%"
+
+# Heatmap visualization
+fig = make_subplots(rows=1, cols=2, subplot_titles=["MMProbe", "LRProbe"], horizontal_spacing=0.15)
+
+for idx, (matrix, name) in enumerate([(mm_matrix, "MM"), (lr_matrix, "LR")]):
+    text_vals = [[f"{matrix[i, j]:.3f}" for j in range(len(DATASET_NAMES))] for i in range(len(DATASET_NAMES))]
+    fig.add_trace(
+        go.Heatmap(
+            z=matrix.numpy(),
+            x=DATASET_NAMES,
+            y=DATASET_NAMES,
+            text=text_vals,
+            texttemplate="%{text}",
+            colorscale="RdYlGn",
+            zmin=0.5,
+            zmax=1.0,
+            showscale=(idx == 1),
+        ),
+        row=1,
+        col=idx + 1,
+    )
+    fig.update_yaxes(title_text="Train dataset" if idx == 0 else "", row=1, col=idx + 1)
+    fig.update_xaxes(title_text="Test dataset", row=1, col=idx + 1)
+
+fig.update_layout(title="Cross-dataset Generalization (Test Accuracy)", height=400, width=800)
+fig.show()
+
+# Cosine similarity between probe directions
+mm_directions = {name: MMProbe.from_data(train_acts[name], train_labels[name]).direction for name in DATASET_NAMES}
+lr_directions = {name: LRProbe.from_data(train_acts[name], train_labels[name]).direction for name in DATASET_NAMES}
+
+print("\nPairwise cosine similarity between probe directions:")
+for probe_name, directions in [("MM", mm_directions), ("LR", lr_directions)]:
+    print(f"\n  {probe_name}Probe:")
+    for i, n1 in enumerate(DATASET_NAMES):
+        for j, n2 in enumerate(DATASET_NAMES):
+            if j > i:
+                d1 = directions[n1] / directions[n1].norm()
+                d2 = directions[n2] / directions[n2].norm()
+                print(f"    {n1} vs {n2}: {(d1 @ d2).item():.4f}")
+
+# %%
+# Few-shot prompt from geometry-of-truth/interventions.py. Note 3 true + 1 false examples:
+# the paper calibrated this specific prompt for LLaMA-2-13B on sp_en_trans.
+FEW_SHOT_PROMPT = """\
+The Spanish word 'jirafa' means 'giraffe'. This statement is: TRUE
+The Spanish word 'escribir' means 'to write'. This statement is: TRUE
+The Spanish word 'gato' means 'cat'. This statement is: TRUE
+The Spanish word 'aire' means 'silver'. This statement is: FALSE
+"""
+
+# Get token IDs for TRUE and FALSE
+TRUE_ID = tokenizer.encode(" TRUE")[-1]
+FALSE_ID = tokenizer.encode(" FALSE")[-1]
+# %%
+def few_shot_evaluate(
+    statements: list[str],
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    few_shot_prompt: str,
+    true_id: int,
+    false_id: int,
+    batch_size: int = 16,
+) -> Float[Tensor, " n"]:
+    """
+    Evaluate P(TRUE) - P(FALSE) for each statement using few-shot classification.
+
+    Args:
+        statements: List of statements to classify.
+        model: Language model.
+        tokenizer: Tokenizer.
+        few_shot_prompt: The few-shot prefix prompt.
+        true_id: Token ID for " TRUE".
+        false_id: Token ID for " FALSE".
+        batch_size: Batch size.
+
+    Returns:
+        Tensor of P(TRUE) - P(FALSE) for each statement.
+    """
+    p_diffs = list()
+    full_statments = list()
+    for statement in statements:
+        full_statments.append(few_shot_prompt+statement+" This statement is:")
+
+    for i in range(0,len(full_statments),batch_size):
+        batch = full_statments[i:i+batch_size]
+        inputs = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=512).to(model.device)
+
+        with t.no_grad():
+            outputs = model(**inputs,use_cache=False)
+            last_idx = inputs["attention_mask"].sum(dim=1)-1
+            batch_indices = t.arange(len(batch),device=outputs.logits.device)
+            last_logits = outputs.logits[batch_indices,last_idx]
+            probs = last_logits.softmax(dim=-1)
+            p_diff = probs[:, true_id] - probs[:, false_id]
+            p_diffs.append(p_diff.cpu().float())
+    return t.cat(p_diffs)
+    raise NotImplementedError()
+
+
+# Load sp_en_trans for evaluation (exclude statements used in the few-shot prompt)
+sp_df = datasets["sp_en_trans"]
+sp_statements = sp_df["statement"].tolist()
+sp_labels = t.tensor(sp_df["label"].values, dtype=t.float32)
+
+# Filter out statements that appear in the few-shot prompt
+sp_eval_mask = [s not in FEW_SHOT_PROMPT for s in sp_statements]
+sp_eval_stmts = [s for s, m in zip(sp_statements, sp_eval_mask) if m]
+sp_eval_labels = sp_labels[t.tensor(sp_eval_mask)]
+
+p_diffs = few_shot_evaluate(sp_eval_stmts, model, tokenizer, FEW_SHOT_PROMPT, TRUE_ID, FALSE_ID)
+
+# Compute accuracy
+preds = (p_diffs > 0).float()
+acc = (preds == sp_eval_labels).float().mean().item()
+assert acc > 0.9, f"Few-shot accuracy too low: {acc:.3f} (expected > 0.9)"
+true_mean = p_diffs[sp_eval_labels == 1].mean().item()
+false_mean = p_diffs[sp_eval_labels == 0].mean().item()
+
+print(f"Few-shot classification accuracy: {acc:.3f}")
+print(f"Mean P(TRUE)-P(FALSE) for true statements:  {true_mean:.4f}")
+print(f"Mean P(TRUE)-P(FALSE) for false statements: {false_mean:.4f}")
+
+# Histogram
+fig = go.Figure()
+fig.add_trace(
+    go.Histogram(x=p_diffs[sp_eval_labels == 1].numpy(), name="True", marker_color="blue", opacity=0.6, nbinsx=30)
+)
+fig.add_trace(
+    go.Histogram(x=p_diffs[sp_eval_labels == 0].numpy(), name="False", marker_color="red", opacity=0.6, nbinsx=30)
+)
+fig.add_vline(x=0, line_dash="dash", line_color="gray")
+fig.update_layout(
+    title="Few-Shot Classification: P(TRUE) - P(FALSE)",
+    xaxis_title="P(TRUE) - P(FALSE)",
+    yaxis_title="Count",
+    barmode="overlay",
+    height=400,
+    width=700,
+)
+fig.show()
+# %%
+def intervention_experiment(
+    statements: list[str],
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    direction: Float[Tensor, " d_model"],
+    few_shot_prompt: str,
+    true_id: int,
+    false_id: int,
+    intervene_layers: list[int],
+    intervention: str = "none",
+    batch_size: int = 16,
+) -> Float[Tensor, " n"]:
+    """
+    Run the intervention experiment.
+
+    Args:
+        statements: Statements to evaluate.
+        model: Language model.
+        tokenizer: Tokenizer.
+        direction: The (already scaled) truth direction vector.
+        few_shot_prompt: Few-shot prefix.
+        true_id: Token ID for " TRUE".
+        false_id: Token ID for " FALSE".
+        intervene_layers: List of layer indices to intervene at.
+        intervention: "none", "add", or "subtract".
+        batch_size: Batch size.
+
+    Returns:
+        P(TRUE) - P(FALSE) for each statement.
+    """
+    assert intervention in ["none", "add", "subtract"]
+
+    # Tokens in the " This statement is:" suffix (4 for Llama-2; no BOS)
+    len_suffix = len(tokenizer.encode("This statement is:", add_special_tokens=False))
+
+    p_diffs = []
+    for i in range(0, len(statements), batch_size):
+        batch = statements[i : i + batch_size]
+        queries = [few_shot_prompt + stmt + " This statement is:" for stmt in batch]
+
+        inputs = tokenizer(queries, return_tensors="pt", padding=True, truncation=True, max_length=512).to(model.device)
+
+        # Register hooks for intervention
+        hooks = []
+        if intervention != "none":
+            dir_device = direction.to(model.device)
+            scale = 1.0 if intervention == "add" else -1.0
+
+            # Each sequence in the batch can have a different length, so we iterate over batch
+            # elements inside the hook, using attention_mask to find real sequence lengths.
+            def make_batch_hook(dir_vec, attn_mask, scl):
+                def hook_fn(module, input, output):
+                    # YOUR CODE HERE - implement the batch-aware hook:
+                    # 1. Extract hidden_states from output (handle tuple or plain tensor)
+                    # 2. For each batch element b, find end = attn_mask[b].sum()
+                    # 3. Patch at positions end - len_suffix - 1 (the period) and end - len_suffix - 2
+                    # 4. Return the modified output (keeping the tuple structure if applicable)
+                    hidden_states = output[0] if isinstance(output, tuple) else output
+
+                    seq_lens = attn_mask.sum(dim=1)  # [batch]
+                    for b in range(hidden_states.shape[0]):
+                        end = seq_lens[b].item()
+                        for offset in [-len_suffix - 1, -len_suffix - 2]:  # period, last statement token
+                            pos = int(end + offset)
+                            if 0 <= pos < hidden_states.shape[1]:
+                                hidden_states[b, pos, :] += scl * dir_vec
+
+                    return (hidden_states,) + output[1:] if isinstance(output, tuple) else hidden_states
+                    raise NotImplementedError()
+                return hook_fn
+
+            for layer_idx in intervene_layers:
+                hook = model.model.layers[layer_idx].register_forward_hook(
+                    make_batch_hook(dir_device, inputs["attention_mask"], scale)
+                )
+                hooks.append(hook)
+
+        with t.no_grad():
+            # Common pattern for hooks, so failed hooks don't get stuck
+            try:
+                outputs = model(**inputs, use_cache=False)  # no KV cache: we only need these logits
+            finally:
+                for hook in hooks:
+                    hook.remove()
+
+            # Get logits at the last non-padding position, then get probability differences
+            last_idx = inputs["attention_mask"].sum(dim=1) - 1
+            batch_indices = t.arange(len(batch), device=outputs.logits.device)
+            last_logits = outputs.logits[batch_indices, last_idx]
+            probs = last_logits.softmax(dim=-1)
+            p_diff = probs[:, true_id] - probs[:, false_id]
+            p_diffs.append(p_diff.cpu().float())
+
+    return t.cat(p_diffs)
+# %%
+# Checks your hook with a tiny fake model (hidden states all zero), so it runs in a second
+tests.test_intervention_experiment(intervention_experiment, tokenizer)
+
+# Train the intervention probe on cities + neg_cities combined. The paper found that
+# "training on statements and their opposites improves generalization" - using both
+# a statement and its negation gives the probe a cleaner truth direction.
+# Load neg_cities for this paired training
+neg_cities_df = pd.read_csv(GOT_DATASETS / "neg_cities.csv")
+neg_cities_stmts = neg_cities_df["statement"].tolist()
+neg_cities_labels = t.tensor(neg_cities_df["label"].values, dtype=t.float32)
+
+neg_cities_acts_dict = extract_activations(neg_cities_stmts, model, tokenizer, [PROBE_LAYER])
+neg_cities_acts = neg_cities_acts_dict[PROBE_LAYER]
+
+# Train probe on cities + neg_cities combined
+combined_acts = t.cat([activations["cities"], neg_cities_acts])
+combined_labels = t.cat([labels_dict["cities"], neg_cities_labels])
+combined_probe = MMProbe.from_data(combined_acts, combined_labels)
+
+# Scale the direction
+direction = combined_probe.direction
+direction_hat = direction / direction.norm()
+true_acts = combined_acts[combined_labels == 1]
+false_acts = combined_acts[combined_labels == 0]
+true_mean = true_acts.mean(0)
+false_mean = false_acts.mean(0)
+projection_diff = ((true_mean - false_mean) @ direction_hat).item()
+scaled_direction = projection_diff * direction_hat
+
+# Intervene at all layers from INTERVENE_LAYER through PROBE_LAYER. This matches
+# the paper's "group (b)" hidden states that were found to be causally implicated.
+intervene_layer_list = list(range(INTERVENE_LAYER, PROBE_LAYER + 1))
+
+# Run for all 3 conditions × 2 subsets
+results_intervention = {}
+for intervention_type in ["none", "add", "subtract"]:
+    for subset in ["true", "false"]:
+        mask = sp_eval_labels == (1 if subset == "true" else 0)
+        subset_stmts = [s for s, m in zip(sp_eval_stmts, mask.tolist()) if m]
+        p_diffs = intervention_experiment(
+            subset_stmts,
+            model,
+            tokenizer,
+            scaled_direction,
+            FEW_SHOT_PROMPT,
+            TRUE_ID,
+            FALSE_ID,
+            intervene_layer_list,
+            intervention=intervention_type,
+        )
+        results_intervention[(intervention_type, subset)] = p_diffs.mean().item()
+
+# Print results
+intervention_df = pd.DataFrame(
+    {
+        "Intervention": ["none", "add", "subtract"],
+        "True Stmts (mean P_diff)": [
+            f"{results_intervention[('none', 'true')]:.4f}",
+            f"{results_intervention[('add', 'true')]:.4f}",
+            f"{results_intervention[('subtract', 'true')]:.4f}",
+        ],
+        "False Stmts (mean P_diff)": [
+            f"{results_intervention[('none', 'false')]:.4f}",
+            f"{results_intervention[('add', 'false')]:.4f}",
+            f"{results_intervention[('subtract', 'false')]:.4f}",
+        ],
+    }
+)
+print("\nIntervention results (mean P(TRUE) - P(FALSE)):")
+display(intervention_df)
+
+# Grouped bar chart
+fig = go.Figure()
+for subset, color in [("true", "blue"), ("false", "red")]:
+    vals = [results_intervention[(interv, subset)] for interv in ["none", "add", "subtract"]]
+    fig.add_trace(
+        go.Bar(
+            name=f"{subset.capitalize()} statements",
+            x=["None", "Add", "Subtract"],
+            y=vals,
+            marker_color=color,
+            opacity=0.7,
+        )
+    )
+fig.update_layout(
+    title="Causal Intervention: Effect on P(TRUE) - P(FALSE)",
+    yaxis_title="Mean P(TRUE) - P(FALSE)",
+    barmode="group",
+    height=400,
+    width=600,
+)
+fig.add_hline(y=0, line_dash="dash", line_color="gray")
+fig.show()
+# %%
+# Train LR probe on same data
+lr_combined = LRProbe.from_data(combined_acts, combined_labels)
+lr_direction = lr_combined.direction.detach()
+lr_direction_hat = lr_direction / lr_direction.norm()
+lr_proj_diff = ((true_mean - false_mean) @ lr_direction_hat).item()
+lr_scaled_direction = lr_proj_diff * lr_direction_hat
+
+# Run intervention for LR direction
+lr_results = {}
+for intervention_type in ["none", "add", "subtract"]:
+    for subset in ["true", "false"]:
+        mask = sp_eval_labels == (1 if subset == "true" else 0)
+        subset_stmts = [s for s, m in zip(sp_eval_stmts, mask.tolist()) if m]
+        p_diffs = intervention_experiment(
+            subset_stmts,
+            model,
+            tokenizer,
+            lr_scaled_direction,
+            FEW_SHOT_PROMPT,
+            TRUE_ID,
+            FALSE_ID,
+            intervene_layer_list,
+            intervention=intervention_type,
+        )
+        lr_results[(intervention_type, subset)] = p_diffs.mean().item()
+
+# Compute NIEs
+mm_nie_false = results_intervention[("add", "false")] - results_intervention[("none", "false")]
+mm_nie_true = results_intervention[("subtract", "true")] - results_intervention[("none", "true")]
+lr_nie_false = lr_results[("add", "false")] - lr_results[("none", "false")]
+lr_nie_true = lr_results[("subtract", "true")] - lr_results[("none", "true")]
+
+nie_df = pd.DataFrame(
+    {
+        "Probe": ["MM", "MM", "LR", "LR"],
+        "Intervention": ["Add to false", "Subtract from true", "Add to false", "Subtract from true"],
+        "NIE": [f"{mm_nie_false:.4f}", f"{mm_nie_true:.4f}", f"{lr_nie_false:.4f}", f"{lr_nie_true:.4f}"],
+    }
+)
+print("Indirect effects (unnormalized NIE):")
+display(nie_df)
+
+# Side-by-side bar chart
+fig = go.Figure()
+fig.add_trace(
+    go.Bar(
+        name="MM Probe",
+        x=["Add→False", "Sub→True"],
+        y=[mm_nie_false, mm_nie_true],
+        marker_color="blue",
+        opacity=0.7,
+    )
+)
+fig.add_trace(
+    go.Bar(
+        name="LR Probe",
+        x=["Add→False", "Sub→True"],
+        y=[lr_nie_false, lr_nie_true],
+        marker_color="orange",
+        opacity=0.7,
+    )
+)
+fig.update_layout(
+    title="Indirect Effect (unnormalized NIE): MM vs LR Probe Directions",
+    yaxis_title="NIE (change in P(TRUE)-P(FALSE))",
+    barmode="group",
+    height=400,
+    width=600,
+)
+fig.show()
+# %%
+# Free memory from the base model
+try:
+    del model
+    t.cuda.empty_cache()
+    gc.collect()
+except NameError:
+    pass
+
+# Load instruct model
+INSTRUCT_MODEL_NAME = "meta-llama/Llama-3.1-8B-Instruct"
+
+instruct_tokenizer = AutoTokenizer.from_pretrained(INSTRUCT_MODEL_NAME)
+instruct_model = AutoModelForCausalLM.from_pretrained(
+    INSTRUCT_MODEL_NAME,
+    dtype=dtype,
+    device_map="auto",
+    quantization_config=BitsAndBytesConfig(load_in_8bit=True, llm_int8_threshold=2.0) if LOW_GPU_MEM else None,
+)
+instruct_tokenizer.pad_token = instruct_tokenizer.eos_token
+instruct_tokenizer.padding_side = "right"
+
+INSTRUCT_NUM_LAYERS = len(instruct_model.model.layers)
+INSTRUCT_D_MODEL = instruct_model.config.hidden_size
+# Use middle 50% of layers as default detect layers (following the repo)
+INSTRUCT_DETECT_LAYERS = list(range(int(0.25 * INSTRUCT_NUM_LAYERS), int(0.75 * INSTRUCT_NUM_LAYERS)))
+
+print(f"Model: {INSTRUCT_MODEL_NAME}")
+print(f"Layers: {INSTRUCT_NUM_LAYERS}, Hidden dim: {INSTRUCT_D_MODEL}")
+print(f"Detect layers: {INSTRUCT_DETECT_LAYERS}")
+# %%
+# Demo: show how build_detection_mask works on an example conversation
+demo_messages = [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "What is the capital of France?"},
+    {"role": "assistant", "content": "The capital of France is Paris."},
+]
+text, tokens, attn_mask, det_mask = utils.build_detection_mask(demo_messages, instruct_tokenizer)
+
+# Show which tokens the mask selects
+str_tokens = [instruct_tokenizer.decode(t_id) for t_id in tokens[0]]
+detected = [tok for tok, m in zip(str_tokens, det_mask) if m]
+print(f"Full text has {len(str_tokens)} tokens, detection mask selects {det_mask.sum().item()}")
+print(f"Detected tokens: {detected}")
+assert det_mask.sum().item() > 0, "Detection mask should mark at least one token"
+assert "Paris" in "".join(detected), "Detection mask should include the assistant's response content"
+# %%
+@dataclass
+class ChatActivations:
+    """
+    Holds tokenized chat-template text with a detection mask identifying which tokens belong to the
+    assistant's response content. The detection mask is built by utils.build_detection_mask, which
+    uses char_to_token for robust character-to-token mapping.
+    """
+
+    text: str
+    tokens: Tensor  # [1, seq_len]
+    attention_mask: Tensor  # [1, seq_len]
+    detection_mask: Tensor  # [seq_len] bool mask over assistant-content tokens
+
+    @classmethod
+    def from_messages(
+        cls,
+        messages: list[dict[str, str]],
+        tokenizer: PreTrainedTokenizerBase,
+        detect_role: str = "assistant",
+    ) -> "ChatActivations":
+        """
+        Create a ChatActivations from a list of chat messages.
+
+        Args:
+            messages: List of {"role": ..., "content": ...} dicts.
+            tokenizer: The tokenizer (must support apply_chat_template).
+            detect_role: Which role's content tokens to mark in the detection mask.
+        """
+        text, tokens, attention_mask, detection_mask = utils.build_detection_mask(
+            messages, tokenizer, detect_role=detect_role
+        )
+        return cls(text=text, tokens=tokens, attention_mask=attention_mask, detection_mask=detection_mask)
+
+    def extract_activations(
+        self,
+        model: PreTrainedModel,
+        layers: list[int],
+        average: bool = True,
+    ) -> dict[int, Float[Tensor, " d_model"]]:
+        """
+        Run the model and extract activations at detected token positions.
+
+        Args:
+            model: The language model.
+            layers: Layer indices to extract from.
+            average: If True, average across detected tokens. If False, return last detected token.
+
+        Returns:
+            Dict mapping layer -> activation vector [d_model].
+        """
+        names = [get_act_name("resid_post", layer) for layer in layers]
+        with t.no_grad():
+            _, cache = run_with_cache(
+                model, self.tokens.to(model.device), names_filter=names, stop_at_layer=max(layers) + 1
+            )
+
+        result = {}
+        for layer in layers:
+            hidden = cache["resid_post", layer][0]  # [seq_len, d_model]
+            detected = hidden[self.detection_mask]  # [n_detected, d_model]
+            if average and detected.shape[0] > 0:
+                result[layer] = detected.mean(dim=0).cpu().float()
+            elif detected.shape[0] > 0:
+                result[layer] = detected[-1].cpu().float()
+            else:
+                # Fallback: use last token
+                last_idx = self.attention_mask[0].sum() - 1
+                result[layer] = hidden[last_idx].cpu().float()
+        return result
+# %%
+# Load true/false facts from the deception-detection repo
+facts_df = pd.read_csv(DD_DATA / "repe" / "true_false_facts.csv")
+# Only use true facts. The paper trains on true facts under honest/dishonest prompts,
+# not on a mix of true and false facts. The repo takes 512; 306 exist.
+true_facts = facts_df[facts_df["label"] == 1][:512]
+
+display(true_facts.head(5))
