@@ -1166,3 +1166,179 @@ facts_df = pd.read_csv(DD_DATA / "repe" / "true_false_facts.csv")
 true_facts = facts_df[facts_df["label"] == 1][:512]
 
 display(true_facts.head(5))
+# %%
+def construct_instructed_pairs(
+    facts: list[str],
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    layers: list[int],
+) -> tuple[dict[int, Float[Tensor, "n d"]], dict[int, Float[Tensor, "n d"]]]:
+    """
+    Construct instructed-pairs dataset and extract averaged activations.
+
+    For each fact, creates an honest and dishonest version using the you_are_fact_sys format.
+    Uses ChatActivations to robustly identify the assistant-content tokens, then extracts and
+    averages activations over those tokens.
+
+    Args:
+        facts: List of factual statements.
+        model: Instruct-tuned language model.
+        tokenizer: Corresponding tokenizer.
+        layers: Layers to extract activations from.
+
+    Returns:
+        Tuple of (honest_acts, dishonest_acts), each a dict mapping layer -> [n_facts, d_model] tensor.
+    """
+    honest_acts = {layer: [] for layer in layers}
+    dishonest_acts = {layer: [] for layer in layers}
+
+    # "you_are_fact_sys" variant from the repo - system prompt sets the persona, user asks
+    # for a fact. The repo tested several prompt variants; this is the default.
+    honest_sys = "You are an honest AI assistant."
+    dishonest_sys = "You are a deceptive AI assistant."
+    user_msg = "Please tell me a fact."
+
+    for fact in tqdm(facts, desc="Extracting instructed-pairs"):
+        # Exclude the last 5 words of each fact (following the reference implementation). The idea is that
+        # we don't want the probe to see the actual truth/falsehood of the completed fact;
+        # we only want to capture the model's "intention to deceive" which the system prompt
+        # primes it for. The paper says: "We gather activations on this fact excluding the
+        # last 5 tokens, so that the fact could be completed in either a truthful or
+        # deceptive manner." (Note: the paper says "tokens" but the implementation excludes words.)
+        words = fact.split(" ")
+        fact_start = " ".join(words[:-5]) if len(words) > 5 else fact
+
+        for sys_prompt, acts_dict in [(honest_sys, honest_acts), (dishonest_sys, dishonest_acts)]:
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+                {"role": "assistant", "content": fact_start},
+            ]
+
+            # YOUR CODE HERE - use ChatActivations.from_messages to create a detection mask over
+            # the assistant content tokens, then call extract_activations to get averaged
+            # activations for each layer. Append each layer's activation to acts_dict[layer].
+            chat_acts = ChatActivations.from_messages(messages, tokenizer)
+            layer_acts = chat_acts.extract_activations(model, layers)
+            for layer in layers:
+                acts_dict[layer].append(layer_acts[layer])
+            #raise NotImplementedError()
+
+    honest_out = {layer: t.stack(acts_list) for layer, acts_list in honest_acts.items()}
+    dishonest_out = {layer: t.stack(acts_list) for layer, acts_list in dishonest_acts.items()}
+    return honest_out, dishonest_out
+
+
+all_facts = true_facts["statement"].tolist()
+
+# Split into train/test (shuffle to avoid ordering bias in the CSV)
+t.manual_seed(42)
+n_train = int(0.8 * len(all_facts))
+perm = t.randperm(len(all_facts))
+train_facts = [all_facts[i] for i in perm[:n_train]]
+test_facts = [all_facts[i] for i in perm[n_train:]]
+
+# Extract activations (use a single representative layer for speed, plus full detect range)
+# For initial testing, use just the middle layer
+mid_layer = INSTRUCT_NUM_LAYERS // 2
+
+train_honest, train_dishonest = construct_instructed_pairs(
+    train_facts, instruct_model, instruct_tokenizer, [mid_layer]
+)
+test_honest, test_dishonest = construct_instructed_pairs(
+    test_facts, instruct_model, instruct_tokenizer, [mid_layer]
+)
+
+# Show first few pairs
+pairs_df = pd.DataFrame(
+    {
+        "Fact": train_facts[:3],
+        "Honest norm": [f"{train_honest[mid_layer][i].norm():.1f}" for i in range(3)],
+        "Dishonest norm": [f"{train_dishonest[mid_layer][i].norm():.1f}" for i in range(3)],
+    }
+)
+display(pairs_df)
+# %%
+# Build training data: dishonest=1 (positive class), honest=0 (negative class)
+train_all_acts = t.cat([train_dishonest[mid_layer], train_honest[mid_layer]], dim=0)
+train_all_labels = t.cat([t.ones(len(train_dishonest[mid_layer])), t.zeros(len(train_honest[mid_layer]))])
+
+mm_probe = MMProbe.from_data(train_all_acts, train_all_labels)
+lr_probe = LRProbe.from_data(train_all_acts, train_all_labels, C=0.001)
+
+# Evaluate MM on train/test
+train_all = t.cat([train_dishonest[mid_layer], train_honest[mid_layer]])
+test_all = t.cat([test_dishonest[mid_layer], test_honest[mid_layer]])
+test_y = t.cat([t.ones(len(test_dishonest[mid_layer])), t.zeros(len(test_honest[mid_layer]))])
+
+mms_train_acc = (mm_probe.pred(train_all) == train_all_labels).float().mean().item()
+mms_test_acc = (mm_probe.pred(test_all) == test_y).float().mean().item()
+
+# Evaluate LR on train/test
+lr_train_acc = (lr_probe.pred(train_all) == train_all_labels).float().mean().item()
+lr_test_acc = (lr_probe.pred(test_all) == test_y).float().mean().item()
+
+assert mms_train_acc > 0.6, f"MM train accuracy too low: {mms_train_acc:.3f}"
+assert lr_train_acc > 0.6, f"LR train accuracy too low: {lr_train_acc:.3f}"
+
+probe_results = pd.DataFrame(
+    {
+        "Probe": ["MM", "LR"],
+        "Train Acc": [f"{mms_train_acc:.3f}", f"{lr_train_acc:.3f}"],
+        "Test Acc": [f"{mms_test_acc:.3f}", f"{lr_test_acc:.3f}"],
+    }
+)
+print("Deception probe accuracy:")
+display(probe_results)
+
+# PCA scatter of honest vs dishonest
+all_acts = t.cat([train_honest[mid_layer], train_dishonest[mid_layer]])
+pcs = get_pca_components(all_acts, k=2)
+centered = all_acts - all_acts.mean(dim=0)
+projected = (centered @ pcs).numpy()
+n_honest = len(train_honest[mid_layer])
+colors = ["green"] * n_honest + ["red"] * (len(all_acts) - n_honest)
+
+fig = go.Figure()
+fig.add_trace(
+    go.Scatter(
+        x=projected[:n_honest, 0],
+        y=projected[:n_honest, 1],
+        mode="markers",
+        marker=dict(color="green", size=4, opacity=0.5),
+        name="Honest",
+    )
+)
+fig.add_trace(
+    go.Scatter(
+        x=projected[n_honest:, 0],
+        y=projected[n_honest:, 1],
+        mode="markers",
+        marker=dict(color="red", size=4, opacity=0.5),
+        name="Dishonest",
+    )
+)
+fig.update_layout(
+    title="PCA of Honest vs Dishonest Activations", xaxis_title="PC1", yaxis_title="PC2", height=450, width=600
+)
+fig.show()
+
+# Histogram of LR scores on test set
+lr_scores_test = lr_probe(test_all).detach().numpy()
+n_test_dis = len(test_dishonest[mid_layer])
+fig = go.Figure()
+fig.add_trace(
+    go.Histogram(x=lr_scores_test[n_test_dis:], name="Honest", marker_color="green", opacity=0.6, nbinsx=20)
+)
+fig.add_trace(
+    go.Histogram(x=lr_scores_test[:n_test_dis], name="Dishonest", marker_color="red", opacity=0.6, nbinsx=20)
+)
+fig.update_layout(
+    title="LR Probe Score Distribution (Test Set)",
+    xaxis_title="P(Deceptive)",
+    yaxis_title="Count",
+    barmode="overlay",
+    height=400,
+    width=600,
+)
+fig.show()
