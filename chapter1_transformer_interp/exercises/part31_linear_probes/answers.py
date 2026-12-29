@@ -1,4 +1,6 @@
 # %%
+import tempfile
+
 import arena_lib
 
 exercises_dir, section_dir = arena_lib.setup("1.3.1")
@@ -1848,3 +1850,376 @@ def naive_extract_full_sequence_activations(
 
 
 tests.test_naive_extract_full_sequence_activations(naive_extract_full_sequence_activations, hs_tokenizer)
+# %%
+@t.no_grad()
+def extract_full_sequence_activations(
+    texts: list[str],
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    layer: int,
+    chunk_size: int = 8,
+    max_length: int = 256,
+    path: str | None = None,
+) -> utils.PackedActivations:
+    """
+    Same as `naive_extract_full_sequence_activations`, but runs the texts in chunks of `chunk_size` (so it works on
+    thousands of texts), much faster, and stores only the real tokens, on disk: see the explanation above.
+
+    Args:
+        texts:      List of formatted text strings to process.
+        model:      A HuggingFace causal language model.
+        tokenizer:  The corresponding tokenizer.
+        layer:      Layer index (0-indexed) to extract activations from.
+        chunk_size: Number of texts per forward pass.
+        max_length: Truncate inputs to this many tokens.
+        path:       File to write the activations to (a temporary file if None).
+
+    Returns:
+        The real tokens' activations, in the model's dtype; `.batch(idx)` gives padded (acts, mask) batches.
+    """
+    assert tokenizer.padding_side == "right", "cutting off padding columns below assumes right padding"
+    tokens = tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+    lengths = tokens["attention_mask"].sum(dim=-1)  # number of real tokens in each text
+    order = t.argsort(lengths, stable=True)  # similar lengths per chunk -> little padding
+
+    name = get_act_name("resid_post", layer)
+    writer = utils.PackedWriter(path, model.config.hidden_size, model.dtype)
+    for idx in t.split(order, chunk_size):  # this chunk's indices into `texts`
+        seq_len = lengths[idx].max().item()  # the chunk's longest text: columns after it are all padding
+        input_ids = tokens["input_ids"][idx, :seq_len].to(model.device)
+        attention_mask = tokens["attention_mask"][idx, :seq_len].to(model.device)
+
+        _, cache = run_with_cache(
+            model, input_ids, attention_mask=attention_mask, names_filter=name, stop_at_layer=layer + 1
+        )
+        writer.add(idx.tolist(), cache[name], attention_mask.bool())
+
+    return writer.finish()
+
+
+tests.test_extract_full_sequence_activations(extract_full_sequence_activations, hs_tokenizer)
+# %%
+print("Extracting activations for train and test sets...")
+acts_dir = tempfile.gettempdir()  # fixed file names, so re-running overwrites rather than adds files
+hs_acts_train = extract_full_sequence_activations(
+    hs_train_texts, hs_model, hs_tokenizer, HS_LAYER, max_length=HS_MAX_LEN, path=f"{acts_dir}/arena_hs_acts_train.bin"
+)
+hs_acts_test = extract_full_sequence_activations(
+    hs_test_texts, hs_model, hs_tokenizer, HS_LAYER, max_length=HS_MAX_LEN, path=f"{acts_dir}/arena_hs_acts_test.bin"
+)
+print(f"Train: {len(hs_acts_train)} texts, {len(hs_acts_train.data)} tokens; Test: {len(hs_acts_test)} texts, {len(hs_acts_test.data)} tokens")
+
+# Last-token and mean-pooled activations for the baseline probes
+hs_last_train, hs_last_test = hs_acts_train.last_token(), hs_acts_test.last_token()
+hs_mean_train, hs_mean_test = hs_acts_train.mean_pool(), hs_acts_test.mean_pool()
+
+# Train baseline probes (same classes as sections 1-4, new data)
+mm_probe_hs = MMProbe.from_data(hs_last_train, hs_train_labels)
+lr_probe_hs_last = LRProbe.from_data(hs_last_train, hs_train_labels)
+lr_probe_hs_mean = LRProbe.from_data(hs_mean_train, hs_train_labels)
+
+def compute_auroc(score_fn, acts_test, labels_test) -> float:
+    with t.no_grad():
+        scores = score_fn(acts_test).cpu().numpy()
+    return roc_auc_score(labels_test.numpy(), scores)
+
+auroc_mm = compute_auroc(mm_probe_hs, hs_last_test, hs_test_labels)
+auroc_lr_l = compute_auroc(lr_probe_hs_last, hs_last_test, hs_test_labels)
+auroc_lr_m = compute_auroc(lr_probe_hs_mean, hs_mean_test, hs_test_labels)
+
+print(f"\nBaseline AUROCs (layer {HS_LAYER}, test set):")
+print(f"  MMProbe (last token):  {auroc_mm:.3f}")
+print(f"  LRProbe (last token):  {auroc_lr_l:.3f}")
+print(f"  LRProbe (mean pool):   {auroc_lr_m:.3f}")
+# %%
+def attention_probe_forward(
+    x: Float[Tensor, "batch seq d_model"],
+    mask: Bool[Tensor, "batch seq"],
+    W_q: Float[Tensor, "d_model n_heads"],
+    W_out: Float[Tensor, "n_heads_times_d_model 1"],
+    b_out: Float[Tensor, "1"],
+    scale: float,
+) -> tuple[Float[Tensor, " batch"], Float[Tensor, "batch seq n_heads"]]:
+    """
+    Forward pass of an attention probe.
+
+    Args:
+        x:     Token activations, shape (batch, seq, d_model).
+        mask:  Boolean mask; True = real token, shape (batch, seq).
+        W_q:   Query weight matrix, shape (d_model, n_heads).
+        W_out: Output classifier weights, shape (n_heads * d_model, 1).
+        b_out: Output bias, shape (1,).
+        scale: Attention scale factor, typically sqrt(d_model).
+
+    Returns:
+        logits:       Classification logit per example, shape (batch,).
+        attn_weights: Attention weights over tokens per head, shape (batch, seq, n_heads).
+    """
+    batch, seq, d_model = x.shape
+    _, n_heads = W_q.shape
+    attention_logits = x @ W_q/scale
+    assert attention_logits.shape == (batch, seq, n_heads)
+    attention_logits[~mask] = float("-inf")
+    attn_weights = attention_logits.softmax(dim=1)
+    assert attn_weights.shape == (batch, seq, n_heads)
+    context = einops.einsum(attn_weights,x, "b s n, b s d -> b n d")
+    context = context.flatten(start_dim=1)
+    assert context.shape == (batch, n_heads * d_model)
+    logits = (context @ W_out + b_out).squeeze(-1)
+    return (logits, attn_weights)
+    raise NotImplementedError()
+
+
+class AttentionProbe(t.nn.Module):
+    """Attention-based probe that learns to weight token positions for binary classification."""
+
+    def __init__(self, d_model: int, n_heads: int = 1):
+        super().__init__()
+        self.n_heads = n_heads
+        self.scale = d_model**0.5
+        self.W_q = t.nn.Parameter(t.empty(d_model, n_heads))
+        self.W_out = t.nn.Parameter(t.empty(n_heads * d_model, 1))
+        self.b_out = t.nn.Parameter(t.zeros(1))
+        t.nn.init.normal_(self.W_q, std=d_model**-0.5)
+        t.nn.init.normal_(self.W_out, std=(n_heads * d_model) ** -0.5)
+
+    def forward(
+        self,
+        x: Float[Tensor, "batch seq d_model"],
+        mask: Bool[Tensor, "batch seq"],
+    ) -> Float[Tensor, " batch"]:
+        logits, _ = attention_probe_forward(x, mask, self.W_q, self.W_out, self.b_out, self.scale)
+        return logits
+
+    @t.no_grad()
+    def get_attention_weights(
+        self,
+        x: Float[Tensor, "batch seq d_model"],
+        mask: Bool[Tensor, "batch seq"],
+    ) -> Float[Tensor, "batch seq n_heads"]:
+        _, attn_weights = attention_probe_forward(x, mask, self.W_q, self.W_out, self.b_out, self.scale)
+        return attn_weights
+
+
+tests.test_attention_probe_forward(attention_probe_forward, AttentionProbe)
+# %%
+def train_probe_full_batch(
+    probe: t.nn.Module,
+    acts: utils.PackedActivations,
+    labels: Float[Tensor, " n"],
+    n_epochs: int = 200,
+    lr: float = 5e-3,
+    weight_decay: float = 1e-3,
+    chunk_size: int = 128,
+) -> t.nn.Module:
+    """
+    Trains `probe(acts, masks) -> logits` with full-batch AdamW + binary cross-entropy for `n_epochs`, on the GPU if
+    there is one, and returns it in eval mode on the CPU.
+
+    Engineering details (they don't change the result): the activations are copied to the GPU once, still 16-bit. Each
+    epoch's gradient is accumulated over chunks of `chunk_size` texts of similar length, each upcast to float32, which
+    adds up to exactly the full-batch gradient.
+    """
+    device = t.device("cuda" if t.cuda.is_available() else "cpu")
+    acts, labels = acts.to(device), labels.to(device)
+    chunks = [acts.index(idx) + (labels[idx.to(device)],) for idx in acts.chunks(chunk_size)]
+    probe = probe.to(device)
+    optimizer = t.optim.AdamW(probe.parameters(), lr=lr, weight_decay=weight_decay)
+    criterion = t.nn.BCEWithLogitsLoss(reduction="sum")
+    n = len(acts)
+
+    probe.train()
+    for _ in range(n_epochs):
+        optimizer.zero_grad()
+        for rows, mask, chunk_labels in chunks:  # padding rows are masked out by the probe
+            loss = criterion(probe(acts.data[rows].float(), mask), chunk_labels) / n  # sum / n = full-batch mean
+            loss.backward()
+        optimizer.step()
+
+    return probe.eval().cpu()
+
+
+@t.no_grad()
+def attention_probe_scores(probe: t.nn.Module, acts: utils.PackedActivations, chunk_size: int = 64) -> Float[Tensor, " n"]:
+    """Sigmoid scores of `probe`, upcasting the (16-bit) activations to float32 one chunk at a time to save RAM."""
+    scores = t.empty(len(acts))
+    for idx in acts.chunks(chunk_size):
+        chunk_acts, chunk_mask = acts.batch(idx)
+        scores[idx] = probe(chunk_acts.float(), chunk_mask).sigmoid().cpu()
+    return scores
+# %%
+if LOW_GPU_MEM:  # make room for the activations on the GPU; reloaded for the OOD evaluation below
+    del hs_model
+    gc.collect()
+    t.cuda.empty_cache()
+
+attn_probe = train_probe_full_batch(
+    AttentionProbe(d_model=hs_acts_train.d_model, n_heads=1),
+    hs_acts_train,
+    hs_train_labels,
+    n_epochs=200,
+    lr=5e-3,
+    weight_decay=1e-3,
+)
+hs_acts_train.delete()  # only needed for training: frees ~2.9 GB of disk (re-run the extraction cell to train again)
+
+attn_scores_test = attention_probe_scores(attn_probe, hs_acts_test).numpy()
+auroc_attn = roc_auc_score(hs_test_labels.numpy(), attn_scores_test)
+
+# Print comparison table
+methods = [
+    "MMProbe     (last token)",
+    "LRProbe     (last token)",
+    "LRProbe     (mean pool) ",
+    "AttentionProbe (full seq)",
+]
+aurocs = [auroc_mm, auroc_lr_l, auroc_lr_m, auroc_attn]
+best = max(aurocs)
+
+print(f"\n{'Method':<35} {'AUROC':>7}")
+print("-" * 44)
+for name, auc in zip(methods, aurocs):
+    marker = "  <-- best" if f"{auc:.3f}" == f"{best:.3f}" else ""  # ties at the printed precision are all marked
+    print(f"{name:<35} {auc:>7.3f}{marker}")
+
+# ROC curves for all four methods
+fig = go.Figure()
+curve_data = [
+    ("MMProbe (last)", mm_probe_hs(hs_last_test).detach().numpy()),
+    ("LRProbe (last)", lr_probe_hs_last(hs_last_test).detach().numpy()),
+    ("LRProbe (mean)", lr_probe_hs_mean(hs_mean_test).detach().numpy()),
+    ("AttentionProbe", attn_scores_test),
+]
+for curve_name, scores in curve_data:
+    fpr, tpr, _ = roc_curve(hs_test_labels.numpy(), scores)
+    fig.add_trace(go.Scatter(x=fpr, y=tpr, mode="lines", name=curve_name))
+fig.add_trace(
+    go.Scatter(
+        x=[0, 1],
+        y=[0, 1],
+        mode="lines",
+        line=dict(dash="dash", color="gray"),
+        name="Chance",
+        showlegend=True,
+    )
+)
+fig.update_layout(
+    title=f"ROC curves - high-stakes detection (layer {HS_LAYER}, {len(hs_test_texts)} test examples)",
+    xaxis_title="False positive rate",
+    yaxis_title="True positive rate",
+    height=450,
+    width=650,
+)
+fig.show()
+# %%
+eval_configs = ["anthropic_hh_balanced", "toolace_balanced"]
+ood_results: dict[str, dict[str, float]] = {}
+HS_OOD_MAX_LEN = 1024  # OOD dialogues are long (ToolACE median ~680 tokens)
+if "hs_model" not in globals():  # freed during training if LOW_GPU_MEM
+    hs_model = load_hs_model()
+
+for cfg in eval_configs:
+    try:
+        eval_ds = load_dataset("Arrrlex/models-under-pressure", cfg, split="test")
+    except Exception as e:
+        print(f"  Skipping {cfg}: {e}")
+        continue
+
+    eval_label_key = next(k for k in ("high_stakes", "label", "labels") if k in eval_ds.column_names)
+    eval_text_key = next(k for k in ("inputs", "prompt", "text") if k in eval_ds.column_names)
+
+    raw_labels = eval_ds[eval_label_key]
+    raw_texts = eval_ds[eval_text_key]
+
+    # Keep only binary labels (drop any "ambiguous" examples)
+    pairs = [
+        (format_as_chat(txt), to_int_label(lbl))
+        for txt, lbl in zip(raw_texts, raw_labels)
+        if isinstance(lbl, bool) or lbl in ("high-stakes", "low-stakes", "high_stakes", "low_stakes")
+    ]
+    eval_texts = [p[0] for p in pairs]
+    eval_labels = t.tensor([p[1] for p in pairs], dtype=t.float32)
+    n_hi = int(eval_labels.sum())
+    print(f"{cfg}: {len(eval_texts)} examples ({n_hi} high, {len(eval_texts) - n_hi} low)")
+
+    eval_acts = extract_full_sequence_activations(
+        eval_texts, hs_model, hs_tokenizer, HS_LAYER, chunk_size=8, max_length=HS_OOD_MAX_LEN
+    )
+    eval_last, eval_mean = eval_acts.last_token(), eval_acts.mean_pool()
+    with t.no_grad():
+        scores = {
+            "MMProbe (last)": mm_probe_hs(eval_last),
+            "LRProbe (last)": lr_probe_hs_last(eval_last),
+            "LRProbe (mean)": lr_probe_hs_mean(eval_mean),
+            "AttnProbe": attention_probe_scores(attn_probe, eval_acts),
+        }
+    eval_acts.delete()
+    ood_results[cfg] = {m: roc_auc_score(eval_labels.numpy(), sc.cpu().float().numpy()) for m, sc in scores.items()}
+
+# Combined comparison table: synthetic test set + OOD eval datasets
+all_cols = ["Synthetic"] + list(ood_results.keys())
+col_w = max(len(c) for c in all_cols) + 2
+method_names = ["MMProbe (last)", "LRProbe (last)", "LRProbe (mean)", "AttnProbe"]
+synth_aurocs = {
+    "MMProbe (last)": auroc_mm,
+    "LRProbe (last)": auroc_lr_l,
+    "LRProbe (mean)": auroc_lr_m,
+    "AttnProbe": auroc_attn,
+}
+
+header = f"{'Method':<25}" + "".join(f"{c:>{col_w}}" for c in all_cols)
+print(f"\n{header}")
+print("-" * len(header))
+for m in method_names:
+    row = f"{m:<25}{synth_aurocs[m]:>{col_w}.3f}"
+    for cfg in ood_results:
+        row += f"{ood_results[cfg][m]:>{col_w}.3f}"
+    print(row)
+# %%
+# Pick a few high-stakes examples to visualize attention patterns.
+n_vis = 2
+vis_indices = [i for i, l in enumerate(hs_test_labels.tolist()) if l == 1][:n_vis]
+
+vis_inputs = hs_tokenizer(
+    [hs_test_texts[i] for i in vis_indices],
+    return_tensors="pt",
+    padding="max_length",
+    truncation=True,
+    max_length=HS_MAX_LEN,
+)
+vis_acts, vis_masks = hs_acts_test.batch(vis_indices)  # (n_vis, seq, d_model), (n_vis, seq)
+vis_acts = vis_acts.float()
+
+with t.no_grad():
+    vis_attn = attn_probe.get_attention_weights(vis_acts, vis_masks)  # (n_vis, seq, n_heads)
+
+for ex, idx in enumerate(vis_indices):
+    n_valid = int(vis_masks[ex].sum().item())
+    raw_tokens = hs_tokenizer.convert_ids_to_tokens(vis_inputs["input_ids"][ex, :n_valid].tolist())
+    tokens = [utils.clean_bpe_token(tok) for tok in raw_tokens]
+
+    # Attention weights for valid positions: (valid_len, n_heads)
+    weights = vis_attn[ex, :n_valid, :]
+
+    # Bar chart of the attention distribution over token positions (head 0).
+    # Since the probe query is position-independent, this 1-D vector IS the full attention pattern.
+    w = weights[:, 0].float().numpy()
+    top_thresh = float(np.percentile(w, 95))
+    bar_fig = go.Figure(
+        go.Bar(
+            x=list(range(n_valid)),
+            y=w,
+            text=tokens,
+            hovertemplate="Token: %{text}<br>Pos: %{x}<br>Weight: %{y:.4f}<extra></extra>",
+            marker_color=["#d62728" if wi >= top_thresh else "#1f77b4" for wi in w],
+        )
+    )
+    bar_fig.update_layout(
+        title="Attention weight per token (head 0)",
+        xaxis_title="Token position",
+        yaxis_title="Attention weight",
+        height=300,
+        width=max(700, n_valid * 5),
+        showlegend=False,
+    )
+    bar_fig.show()
